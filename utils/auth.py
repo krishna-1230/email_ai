@@ -1,83 +1,64 @@
-import os
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
+"""Google OAuth for Gmail and Calendar."""
+
 import pickle
 from pathlib import Path
-import logging
-from cachetools import LRUCache
 
-# Disable the googleapiclient file_cache warning
-logging.getLogger('googleapiclient.discovery_cache').setLevel(logging.ERROR)
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import InstalledAppFlow
 
-# Gmail API and Google Calendar API scopes
+from backend.errors import MailError
+
+ROOT = Path(__file__).resolve().parent.parent
+TOKEN_PATH = ROOT / "token.pickle"
+CLIENT_PATH = ROOT / "credentials.json"
+
 SCOPES = [
-    'https://www.googleapis.com/auth/gmail.readonly', 
-    'https://www.googleapis.com/auth/gmail.send',
-    'https://www.googleapis.com/auth/calendar',         # Full access to Calendar
-    'https://www.googleapis.com/auth/calendar.events'   # Full access to Calendar events
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events",
 ]
 
-def get_gmail_service():
-    """Get Gmail API service instance and credentials."""
-    creds = None
-    token_path = Path('token.pickle')
-    
-    # Check if we need to handle scope changes
-    scope_expanded = False
-    
-    # Load existing credentials if available
-    if token_path.exists():
-        with open(token_path, 'rb') as token:
-            creds = pickle.load(token)
-            
-        # Check if the credentials have the required scopes
-        if creds and creds.valid:
-            current_scopes = creds.scopes if hasattr(creds, 'scopes') else []
-            missing_scopes = [scope for scope in SCOPES if scope not in current_scopes]
-            
-            if missing_scopes:
-                logging.info(f"Need to update token with new scopes: {missing_scopes}")
-                creds = None
-                scope_expanded = True
-    
-    # Refresh or create new credentials if needed
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+
+def _save(creds):
+    with open(TOKEN_PATH, "wb") as handle:
+        pickle.dump(creds, handle)
+
+
+def load_credentials():
+    """Return usable saved credentials, or None if the user has to sign in."""
+    if not TOKEN_PATH.exists():
+        return None
+    try:
+        # The pickle is written only by this module, into the project folder.
+        with open(TOKEN_PATH, "rb") as handle:
+            creds = pickle.load(handle)
+        if set(SCOPES) - set(creds.scopes or []):
+            return None
+        if creds.valid:
+            return creds
+        if creds.expired and creds.refresh_token:
             creds.refresh(Request())
-        else:
-            if scope_expanded:
-                logging.info("Creating new token with expanded scopes")
-                if token_path.exists():
-                    token_path.unlink()  # Remove the old token
-            
-            flow = InstalledAppFlow.from_client_secrets_file(
-                'credentials.json', SCOPES)
-            creds = flow.run_local_server(port=0)
-        
-        # Save credentials for future use
-        with open(token_path, 'wb') as token:
-            pickle.dump(creds, token)
-    
-    # Build and return Gmail service and credentials with in-memory cache
-    cache = LRUCache(maxsize=1024)
-    service = build('gmail', 'v1', credentials=creds, cache=cache)
-    return service, creds
+            _save(creds)
+            return creds
+    except (pickle.UnpicklingError, EOFError, AttributeError, GoogleAuthError):
+        return None
+    return None
 
-def check_credentials():
-    """Check if valid credentials exist."""
-    token_path = Path('token.pickle')
-    if not token_path.exists():
-        return False
-    
-    with open(token_path, 'rb') as token:
-        creds = pickle.load(token)
-    
-    return creds and creds.valid
 
-def revoke_credentials():
-    """Revoke and remove stored credentials."""
-    token_path = Path('token.pickle')
-    if token_path.exists():
-        token_path.unlink() 
+def sign_in():
+    """Run the browser consent flow and remember the result."""
+    if not CLIENT_PATH.exists():
+        raise MailError("credentials.json is missing. See 'Live setup' in the README.")
+    try:
+        flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_PATH), SCOPES)
+        creds = flow.run_local_server(port=0)
+    except Exception as exc:  # the flow raises unrelated types for bad files and denials
+        raise MailError(f"Google sign-in failed: {exc}") from exc
+    _save(creds)
+    return creds
+
+
+def sign_out():
+    TOKEN_PATH.unlink(missing_ok=True)

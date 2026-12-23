@@ -1,0 +1,6 @@
+# Listen on this machine only: in live mode the app can read and send your mail.
+[server]
+address = "localhost"
+
+[browser]
+gatherUsageStats = false

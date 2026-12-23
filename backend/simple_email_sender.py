@@ -1,109 +1,66 @@
-"""
-Simple email sender module that provides straightforward functions to send emails.
-"""
+"""Build a reply and send it over SMTP, or through the Gmail API if SMTP is not set."""
 
-import os
-import logging
-from dotenv import load_dotenv
+import base64
+import re
 import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.utils import formataddr
+import ssl
+from email.message import EmailMessage
 
-# Setup basic logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(name)s - %(message)s'
-)
-logger = logging.getLogger("simple_email_sender")
+from backend.errors import MailError
 
-# Load environment variables
-load_dotenv()
+ADDRESS = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 
-def send_simple_email(recipient_email, message_body, subject="Email from AI Assistant", sender_name="AI Email Assistant"):
-    """
-    Send a simple email to the specified recipient.
-    Uses the SMTP configuration from environment variables.
-    
-    Args:
-        recipient_email (str): The recipient's email address
-        message_body (str): The message content
-        subject (str, optional): Email subject line. Default is "Email from AI Assistant"
-        sender_name (str, optional): Display name for the sender. Default is "AI Email Assistant"
-        
-    Returns:
-        bool: True if successful, False if failed
-    """
-    # Get SMTP settings from environment variables
-    smtp_server = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
-    smtp_port = int(os.environ.get("SMTP_PORT", 587))
-    smtp_username = os.environ.get("SMTP_USERNAME", "")
-    smtp_password = os.environ.get("SMTP_PASSWORD", "")
-    
-    # Validate SMTP settings
-    if not smtp_username or not smtp_password:
-        logger.error("SMTP credentials not found. Set SMTP_USERNAME and SMTP_PASSWORD in .env file.")
-        return False
-    
-    try:
-        # Create message
-        message = MIMEMultipart()
-        message["To"] = recipient_email
-        
-        # Format the From header with display name
-        message["From"] = formataddr((sender_name, smtp_username))
-        message["Subject"] = subject
-        
-        # Attach message body
-        message.attach(MIMEText(message_body, "plain"))
-        
-        # Connect to SMTP server and send
-        try:
-            with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
-                server.starttls()  # Secure the connection
-                server.login(smtp_username, smtp_password)
-                server.send_message(message)
-            
-            logger.info(f"Email sent successfully to {recipient_email}")
-            return True
-        except smtplib.SMTPException as smtp_err:
-            logger.error(f"SMTP error: {smtp_err}")
-            return False
-        
-    except Exception as e:
-        logger.error(f"Failed to send email: {e}")
-        return False
 
-def send_reply_email(recipient_email, message_body, subject="Re: Email from AI Assistant", sender_name="AI Email Assistant"):
-    """
-    Send a reply email (adds Re: to subject if not already present).
-    
-    Args:
-        recipient_email (str): The recipient's email address
-        message_body (str): The message content
-        subject (str, optional): Email subject line. Default is "Re: Email from AI Assistant"
-        sender_name (str, optional): Display name for the sender. Default is "AI Email Assistant"
-        
-    Returns:
-        bool: True if successful, False if failed
-    """
-    # Ensure subject has Re: prefix
-    if subject and not subject.startswith("Re:"):
+def build_reply(thread, sender, recipient, body):
+    """The exact message that will be sent. The review screen is drawn from it."""
+    recipient, body = recipient.strip(), body.strip()
+    if not ADDRESS.match(recipient):
+        raise MailError(f"{recipient or '(empty)'} is not a single valid email address.")
+    if not body:
+        raise MailError("The reply is empty.")
+    latest = thread["messages"][-1]
+    # A header cannot contain line breaks; folded incoming subjects do.
+    subject = " ".join(latest["subject"].split())
+    if not subject.lower().startswith("re:"):
         subject = f"Re: {subject}"
-    elif not subject:
-        subject = "Re: (No Subject)"
-    
-    # Use the simple email function
-    return send_simple_email(recipient_email, message_body, subject, sender_name)
 
-def send_formal_reply(recipient_email, message_body, subject="Re: Email from AI Assistant"):
-    """Convenience function to send a formal reply"""
-    return send_reply_email(recipient_email, message_body, subject, "AI Assistant (Formal)")
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = recipient
+    message["Subject"] = subject
+    if latest.get("message_id"):
+        message_id = latest["message_id"].strip()
+        message["In-Reply-To"] = message_id
+        message["References"] = " ".join(f"{latest.get('references', '')} {message_id}".split())
+    message.set_content(body)
+    return message
 
-def send_casual_reply(recipient_email, message_body, subject="Re: Email from AI Assistant"):
-    """Convenience function to send a casual reply"""
-    return send_reply_email(recipient_email, message_body, subject, "AI Assistant (Casual)")
 
-def send_direct_reply(recipient_email, message_body, subject="Re: Email from AI Assistant"):
-    """Convenience function to send a direct reply"""
-    return send_reply_email(recipient_email, message_body, subject, "AI Assistant (Direct)") 
+class SmtpSender:
+    def __init__(self, server, port, username, password, smtp=smtplib.SMTP):
+        self.server, self.port = server, port
+        self.username, self.password = username, password
+        self.smtp = smtp
+
+    def send(self, message, thread_id):
+        try:
+            with self.smtp(self.server, self.port, timeout=30) as connection:
+                connection.starttls(context=ssl.create_default_context())
+                connection.login(self.username, self.password)
+                connection.send_message(message)
+        except (smtplib.SMTPException, OSError) as exc:
+            raise MailError(f"SMTP send failed: {exc}") from exc
+
+
+class GmailSender:
+    def __init__(self, service):
+        self.service = service
+
+    def send(self, message, thread_id):
+        raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+        try:
+            self.service.users().messages().send(
+                userId="me", body={"raw": raw, "threadId": thread_id}
+            ).execute()
+        except Exception as exc:
+            raise MailError(f"Gmail send failed: {exc}") from exc

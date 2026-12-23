@@ -1,271 +1,137 @@
-import os
-from typing import List, Dict, Any, Optional
-from datetime import datetime, timedelta
-import pytz
-import logging
-import streamlit as st
-from backend.scheduler import MeetingScheduler
+"""Streamlit screens for the calendar."""
 
-logger = logging.getLogger(__name__)
+from datetime import datetime, timedelta
+
+import streamlit as st
+
+from backend.errors import CalendarError
+from backend.scheduler import parse_attendees
+
+DURATIONS = [15, 30, 45, 60, 90, 120]
+
+
+def slot_label(slot):
+    return f"{slot['start']:%a %d %b, %H:%M} to {slot['end']:%H:%M %Z}"
+
+
+def _minutes(value):
+    return f"{value} minutes"
+
 
 class CalendarManager:
-    def __init__(self, meeting_scheduler: MeetingScheduler):
-        """
-        Initialize the calendar manager with a meeting scheduler.
-        
-        Args:
-            meeting_scheduler: Instance of MeetingScheduler
-        """
-        self.meeting_scheduler = meeting_scheduler
-        
-    def get_upcoming_meetings(self, max_results: int = 10) -> List[Dict[str, Any]]:
-        """
-        Get upcoming meetings from the calendar.
-        
-        Args:
-            max_results: Maximum number of meetings to return
-            
-        Returns:
-            List of upcoming meetings
-        """
-        try:
-            return self.meeting_scheduler.get_upcoming_meetings(max_results)
-        except Exception as e:
-            logger.error(f"Error getting upcoming meetings: {e}")
-            return []
-    
+    def __init__(self, scheduler):
+        self.scheduler = scheduler
+
     def render_calendar_management_ui(self):
-        """Render the calendar management UI in Streamlit."""
-        st.header("Calendar Management")
-        
-        # Create tabs for different calendar functions
-        cal_tabs = st.tabs(["Upcoming Meetings", "Schedule Meeting", "Manage Meetings"])
-        
-        # Tab 1: Upcoming Meetings
-        with cal_tabs[0]:
-            st.subheader("Your Upcoming Meetings")
-            
-            with st.spinner("Loading your calendar..."):
-                upcoming_meetings = self.get_upcoming_meetings(max_results=15)
-                
-                if not upcoming_meetings:
-                    st.info("No upcoming meetings found on your calendar.")
-                else:
-                    # Display each meeting as an expandable item
-                    for i, meeting in enumerate(upcoming_meetings):
-                        with st.expander(f"{meeting['summary']} - {meeting['start']}"):
-                            st.write(f"**Time:** {meeting['start']} to {meeting['end']}")
-                            
-                            if meeting.get('location'):
-                                st.write(f"**Location:** {meeting['location']}")
-                            
-                            if meeting.get('description'):
-                                st.write("**Description:**")
-                                st.write(meeting['description'])
-                            
-                            if meeting.get('attendees'):
-                                attendees = [a.get('email', '') for a in meeting['attendees']]
-                                st.write(f"**Attendees:** {', '.join(attendees)}")
-                            
-                            # Actions for this meeting
-                            col1, col2 = st.columns(2)
-                            with col1:
-                                if st.button("Cancel Meeting", key=f"cancel_{i}"):
-                                    with st.spinner("Cancelling meeting..."):
-                                        success = self.meeting_scheduler.cancel_meeting(
-                                            meeting['id'], 
-                                            notify_attendees=True
-                                        )
-                                        if success:
-                                            st.success("Meeting cancelled successfully!")
-                                            st.button("Refresh", key=f"refresh_cancel_{i}", 
-                                                      on_click=st.rerun)
-                                        else:
-                                            st.error("Failed to cancel meeting.")
-                            
-                            with col2:
-                                if st.button("Edit Meeting", key=f"edit_{i}"):
-                                    st.session_state.meeting_to_edit = meeting
-                                    st.session_state.editing_meeting = True
-            
-            if st.button("Refresh Calendar", key="refresh_calendar"):
-                st.rerun()
-        
-        # Tab 2: Schedule Meeting
-        with cal_tabs[1]:
-            st.subheader("Schedule a New Meeting")
-            
-            with st.form(key="schedule_meeting_form"):
-                meeting_title = st.text_input("Meeting Title", key="new_meeting_title")
-                meeting_desc = st.text_area("Meeting Description", key="new_meeting_desc")
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    meeting_date = st.date_input("Date", datetime.now() + timedelta(days=1))
-                with col2:
-                    meeting_time = st.time_input("Start Time", datetime.now().replace(hour=10, minute=0))
-                
-                duration_options = {"15 minutes": 15, "30 minutes": 30, "45 minutes": 45, 
-                                   "1 hour": 60, "1.5 hours": 90, "2 hours": 120}
-                duration = st.selectbox("Duration", options=list(duration_options.keys()), index=1)
-                
-                meeting_location = st.text_input("Location (optional)", key="new_meeting_location")
-                meeting_attendees = st.text_input("Attendees (comma-separated emails)", key="new_meeting_attendees")
-                
-                submit_button = st.form_submit_button("Schedule Meeting")
-                
-                if submit_button:
-                    if meeting_title and meeting_attendees:
-                        # Process the form data
-                        start_time = datetime.combine(meeting_date, meeting_time)
-                        duration_mins = duration_options[duration]
-                        end_time = start_time + timedelta(minutes=duration_mins)
-                        
-                        attendee_list = [email.strip() for email in meeting_attendees.split(',')]
-                        
-                        with st.spinner("Scheduling meeting..."):
-                            event = self.meeting_scheduler.schedule_meeting(
-                                start_time,
-                                end_time,
-                                attendee_list,
-                                meeting_title,
-                                meeting_desc,
-                                meeting_location
-                            )
-                            
-                            if event:
-                                st.success("Meeting scheduled successfully!")
-                                # Link to the Google Calendar event
-                                event_id = event['id']
-                                cal_url = f"https://calendar.google.com/calendar/event?eid={event_id}"
-                                st.markdown(f"[View in Google Calendar]({cal_url})")
-                            else:
-                                st.error("Failed to schedule meeting.")
-                    else:
-                        st.warning("Please provide a title and at least one attendee.")
-        
-        # Tab 3: Manage Meetings
-        with cal_tabs[2]:
-            st.subheader("Find Available Meeting Times")
-            
-            col1, col2 = st.columns(2)
-            with col1:
-                days_ahead = st.slider("Look ahead (days)", min_value=1, max_value=14, value=7)
-            with col2:
-                duration_mins = st.selectbox(
-                    "Meeting duration",
-                    options=[15, 30, 45, 60, 90, 120],
-                    index=1,
-                    format_func=lambda x: f"{x} minutes"
-                )
-            
-            if st.button("Find Available Slots"):
-                with st.spinner("Finding available meeting times..."):
-                    available_slots = self.meeting_scheduler.get_available_slots(
-                        duration_minutes=duration_mins, 
-                        days_ahead=days_ahead
-                    )
-                    
-                    if available_slots:
-                        st.success(f"Found {len(available_slots)} available slots")
-                        
-                        # Display available slots
-                        for i, slot in enumerate(available_slots):
-                            with st.expander(f"Option {i+1}: {slot['start']}"):
-                                st.write(f"Duration: {slot['duration']}")
-                                
-                                if st.button("Use This Slot", key=f"slot_{i}"):
-                                    st.session_state.selected_slot = slot
-                                    st.session_state.scheduling_new_meeting = True
-                    else:
-                        st.warning("No available slots found in the specified timeframe.")
-            
-            # Handle editing existing meeting if selected
-            if hasattr(st.session_state, 'editing_meeting') and st.session_state.editing_meeting:
-                meeting = st.session_state.meeting_to_edit
-                st.subheader(f"Edit Meeting: {meeting['summary']}")
-                
-                with st.form(key="edit_meeting_form"):
-                    edit_title = st.text_input("Meeting Title", value=meeting['summary'])
-                    edit_desc = st.text_area("Meeting Description", value=meeting.get('description', ''))
-                    
-                    # Parse dates
-                    try:
-                        start_dt = datetime.strptime(meeting['start'], "%Y-%m-%d %I:%M %p")
-                        edit_date = start_dt.date()
-                        edit_time = start_dt.time()
-                    except:
-                        edit_date = datetime.now().date()
-                        edit_time = datetime.now().time()
-                    
-                    col1, col2 = st.columns(2)
-                    with col1:
-                        new_date = st.date_input("Date", edit_date)
-                    with col2:
-                        new_time = st.time_input("Start Time", edit_time)
-                    
-                    duration_options = {"15 minutes": 15, "30 minutes": 30, "45 minutes": 45, 
-                                       "1 hour": 60, "1.5 hours": 90, "2 hours": 120}
-                    selected_duration = "30 minutes"  # Default
-                    
-                    try:
-                        end_dt = datetime.strptime(meeting['end'], "%Y-%m-%d %I:%M %p")
-                        duration_mins = int((end_dt - start_dt).total_seconds() / 60)
-                        for label, mins in duration_options.items():
-                            if mins == duration_mins:
-                                selected_duration = label
-                                break
-                    except:
-                        pass
-                    
-                    new_duration = st.selectbox("Duration", options=list(duration_options.keys()), 
-                                             index=list(duration_options.keys()).index(selected_duration))
-                    
-                    new_location = st.text_input("Location (optional)", 
-                                              value=meeting.get('location', ''))
-                    
-                    # Prepare attendees string
-                    attendee_emails = []
-                    if meeting.get('attendees'):
-                        for attendee in meeting['attendees']:
-                            if 'email' in attendee:
-                                attendee_emails.append(attendee['email'])
-                    
-                    new_attendees = st.text_input("Attendees (comma-separated emails)", 
-                                               value=', '.join(attendee_emails))
-                    
-                    update_button = st.form_submit_button("Update Meeting")
-                    cancel_button = st.form_submit_button("Cancel")
-                    
-                    if cancel_button:
-                        st.session_state.editing_meeting = False
-                        st.rerun()
-                    
-                    if update_button:
-                        if edit_title:
-                            # Process the form data
-                            start_time = datetime.combine(new_date, new_time)
-                            duration_mins = duration_options[new_duration]
-                            end_time = start_time + timedelta(minutes=duration_mins)
-                            
-                            attendee_list = [email.strip() for email in new_attendees.split(',')]
-                            
-                            with st.spinner("Updating meeting..."):
-                                updated_event = self.meeting_scheduler.update_meeting(
-                                    meeting['id'],
-                                    start_time=start_time,
-                                    end_time=end_time,
-                                    attendees=attendee_list,
-                                    summary=edit_title,
-                                    description=edit_desc,
-                                    location=new_location
-                                )
-                                
-                                if updated_event:
-                                    st.success("Meeting updated successfully!")
-                                    st.session_state.editing_meeting = False
-                                    st.button("Return to Calendar", on_click=st.rerun)
-                                else:
-                                    st.error("Failed to update meeting.")
-                        else:
-                            st.warning("Please provide a meeting title.") 
+        st.header("Calendar")
+        if notice := st.session_state.pop("calendar_notice", None):
+            st.success(notice)
+        upcoming, new, free = st.tabs(["Upcoming", "New meeting", "Free slots"])
+        # Free slots render before the form so a chosen slot can prefill it.
+        for tab, section in ((upcoming, self._upcoming), (free, self._free_slots), (new, self._new_meeting)):
+            with tab:
+                try:
+                    section()
+                except CalendarError as exc:
+                    st.error(str(exc))
+
+    def _done(self, notice):
+        st.session_state.calendar_notice = notice
+        st.session_state.pop("cancelling", None)
+        st.session_state.pop("editing", None)
+        st.rerun()
+
+    def _upcoming(self):
+        meetings = self.scheduler.get_upcoming_meetings()
+        if not meetings:
+            st.info("Nothing coming up.")
+        for meeting in meetings:
+            key = meeting["id"]
+            when = (f"{meeting['start']:%a %d %b} (all day)" if meeting["all_day"]
+                    else slot_label(meeting))
+            with st.container(border=True):
+                st.text(f"{meeting['summary']}\n{when}")
+                details = [meeting["location"], ", ".join(meeting["attendees"]), meeting["description"]]
+                if any(details):
+                    st.text("\n".join(d for d in details if d))
+                edit, cancel = st.columns(2)
+                if edit.button("Edit", key=f"edit_{key}"):
+                    st.session_state.editing = key
+                if cancel.button("Cancel meeting", key=f"cancel_{key}"):
+                    st.session_state.cancelling = key
+                if st.session_state.get("cancelling") == key:
+                    st.warning("Cancel this meeting? Attendees will be notified.")
+                    if st.button("Yes, cancel it", key=f"confirm_cancel_{key}"):
+                        self.scheduler.cancel_meeting(key)
+                        self._done("Meeting cancelled.")
+                if st.session_state.get("editing") == key:
+                    self._edit_form(meeting)
+
+    def _edit_form(self, meeting):
+        key = meeting["id"]
+        with st.form(f"edit_form_{key}"):
+            title = st.text_input("Title", value=meeting["summary"], key=f"et_{key}")
+            description = st.text_area("Description", value=meeting["description"], key=f"ed_{key}")
+            location = st.text_input("Location", value=meeting["location"], key=f"el_{key}")
+            attendees = st.text_input("Attendees (comma separated)",
+                                      value=", ".join(meeting["attendees"]), key=f"ea_{key}")
+            start = end = None
+            if meeting["all_day"]:
+                st.caption("All-day event: the date is left unchanged.")
+            else:
+                left, middle, right = st.columns(3)
+                day = left.date_input("Date", meeting["start"].date(), key=f"eday_{key}")
+                clock = middle.time_input("Start", meeting["start"].time(), key=f"etime_{key}")
+                current = int((meeting["end"] - meeting["start"]).total_seconds() // 60)
+                options = sorted(set(DURATIONS) | {current})
+                length = right.selectbox("Length", options, index=options.index(current),
+                                         format_func=_minutes, key=f"elen_{key}")
+                start = datetime.combine(day, clock)
+                end = start + timedelta(minutes=length)
+            if st.form_submit_button("Save changes"):
+                self.scheduler.update_meeting(
+                    key, summary=title, description=description, location=location,
+                    attendees=parse_attendees(attendees), start_time=start, end_time=end)
+                self._done("Meeting updated.")
+
+    def _free_slots(self):
+        left, right = st.columns(2)
+        days = left.slider("Look ahead (days)", 1, 14, 7)
+        length = right.selectbox("Meeting length", DURATIONS, index=1, format_func=_minutes, key="free_length")
+        if st.button("Find free slots"):
+            st.session_state.free_slots = (
+                length, self.scheduler.get_available_slots(duration_minutes=length, days_ahead=days))
+        if "free_slots" not in st.session_state:
+            return
+        found_length, slots = st.session_state.free_slots
+        if not slots:
+            st.warning("No free weekday slot between 09:00 and 17:00 in that window.")
+        for index, slot in enumerate(slots):
+            if st.button(f"Use {slot_label(slot)}", key=f"free_{index}"):
+                st.session_state.new_day = slot["start"].date()
+                st.session_state.new_start = slot["start"].time()
+                st.session_state.new_length = found_length
+                st.info("Filled into the New meeting tab.")
+
+    def _new_meeting(self):
+        tomorrow = self.scheduler.now().date() + timedelta(days=1)
+        st.session_state.setdefault("new_day", tomorrow)
+        st.session_state.setdefault("new_start", datetime.min.replace(hour=10).time())
+        st.session_state.setdefault("new_length", 30)
+        with st.form("new_meeting"):
+            title = st.text_input("Title", key="new_title")
+            description = st.text_area("Description", key="new_description")
+            left, middle, right = st.columns(3)
+            day = left.date_input("Date", key="new_day")
+            clock = middle.time_input("Start", key="new_start")
+            length = right.selectbox("Length", DURATIONS, format_func=_minutes, key="new_length")
+            location = st.text_input("Location", key="new_location")
+            attendees = st.text_input("Attendees (comma separated)", key="new_attendees")
+            invite = st.checkbox("Email invitations to attendees", value=True)
+            st.caption(f"Times are in {self.scheduler.zone.key}.")
+            if st.form_submit_button("Create meeting"):
+                start = datetime.combine(day, clock)
+                self.scheduler.schedule_meeting(
+                    start, start + timedelta(minutes=length), parse_attendees(attendees),
+                    title, description, location, send_invites=invite)
+                self._done("Meeting created.")

@@ -1,96 +1,86 @@
+"""Settings from the environment. Demo mode needs none of them."""
+
 import os
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from dotenv import load_dotenv
-from typing import Dict, List
 
-def load_config() -> Dict[str, str]:
-    """Load and validate environment variables."""
-    # Load .env file
-    load_dotenv()
-    
-    # Required environment variables
-    required_vars = [
-        'GMAIL_CLIENT_ID',
-        'GMAIL_CLIENT_SECRET',
-        'GEMINI_API_KEY',
-        'PINECONE_API_KEY',
-        'PINECONE_ENVIRONMENT'
-    ]
-    
-    # Optional environment variables with defaults
-    optional_vars = {
-        'DEBUG': 'False',
-        'LOG_LEVEL': 'INFO',
-        'DEFAULT_REPLY_TONE': 'formal',
-        'MAX_THREADS_TO_FETCH': '10',
-        'MEETING_DURATION_MINUTES': '30',
-        'DAYS_AHEAD_FOR_SCHEDULING': '7',
-        'DEFAULT_TARGET_LANGUAGE': 'en',
-        'ENABLE_AUTO_TRANSLATION': 'False',
-        'SESSION_TIMEOUT_MINUTES': '60',
-        'OLLAMA_HOST': 'http://localhost:11434',
-        'OLLAMA_MODEL': 'llama2'
-    }
-    
-    # Check required variables
-    missing_vars = [var for var in required_vars if not os.getenv(var)]
-    if missing_vars:
-        raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
-    
-    # Get all environment variables
-    config = {}
-    
-    # Add required variables
-    for var in required_vars:
-        config[var] = os.getenv(var)
-    
-    # Add optional variables with defaults
-    for var, default in optional_vars.items():
-        config[var] = os.getenv(var, default)
-    
-    return config
+from backend.errors import ConfigError
 
-def validate_config(config: Dict[str, str]) -> List[str]:
-    """Validate configuration values."""
-    errors = []
-    
-    # Validate boolean values
-    bool_vars = ['DEBUG', 'ENABLE_AUTO_TRANSLATION']
-    for var in bool_vars:
-        if config[var].lower() not in ['true', 'false']:
-            errors.append(f"{var} must be 'true' or 'false'")
-    
-    # Validate numeric values
-    numeric_vars = {
-        'MAX_THREADS_TO_FETCH': (1, 100),
-        'MEETING_DURATION_MINUTES': (15, 480),
-        'DAYS_AHEAD_FOR_SCHEDULING': (1, 30),
-        'SESSION_TIMEOUT_MINUTES': (5, 1440)
-    }
-    
-    for var, (min_val, max_val) in numeric_vars.items():
-        try:
-            value = int(config[var])
-            if not min_val <= value <= max_val:
-                errors.append(f"{var} must be between {min_val} and {max_val}")
-        except ValueError:
-            errors.append(f"{var} must be a number")
-    
-    # Validate tone
-    if config['DEFAULT_REPLY_TONE'] not in ['formal', 'casual', 'direct']:
-        errors.append("DEFAULT_REPLY_TONE must be 'formal', 'casual', or 'direct'")
-    
-    # Validate language code
-    if not config['DEFAULT_TARGET_LANGUAGE'].isalpha() or len(config['DEFAULT_TARGET_LANGUAGE']) != 2:
-        errors.append("DEFAULT_TARGET_LANGUAGE must be a 2-letter language code")
-    
-    return errors
+ROOT = Path(__file__).resolve().parent.parent
 
-def get_config() -> Dict[str, str]:
-    """Get validated configuration."""
-    config = load_config()
-    errors = validate_config(config)
-    
-    if errors:
-        raise ValueError("Configuration validation failed:\n" + "\n".join(errors))
-    
-    return config 
+
+@dataclass(frozen=True)
+class Settings:
+    live: bool
+    gemini_api_key: str
+    gemini_model: str
+    embedding_model: str
+    pinecone_api_key: str
+    pinecone_index: str
+    pinecone_dimensions: int
+    smtp_server: str
+    smtp_port: int
+    smtp_username: str
+    smtp_password: str
+    timezone: str
+    max_threads: int
+    meeting_minutes: int
+    days_ahead: int
+    target_language: str
+    memory_path: Path
+
+
+def _int(env, name, default, low, high):
+    raw = env.get(name) or str(default)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number, got {raw!r}.") from None
+    if not low <= value <= high:
+        raise ConfigError(f"{name} must be between {low} and {high}, got {value}.")
+    return value
+
+
+def load_settings(env=None) -> Settings:
+    """Build settings from `env`, or from `.env` plus the process environment."""
+    if env is None:
+        load_dotenv(ROOT / ".env")
+        env = os.environ
+
+    mode = (env.get("APP_MODE") or "demo").strip().lower()
+    if mode not in ("demo", "live"):
+        raise ConfigError(f"APP_MODE must be 'demo' or 'live', got {mode!r}.")
+    live = mode == "live"
+
+    key = env.get("GEMINI_API_KEY", "")
+    if live and not key:
+        raise ConfigError("APP_MODE=live needs GEMINI_API_KEY. Add it to .env, or use APP_MODE=demo.")
+
+    timezone = env.get("TIMEZONE") or "UTC"
+    try:
+        ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError(f"TIMEZONE {timezone!r} is not an IANA name such as 'Asia/Kolkata'.") from None
+
+    return Settings(
+        live=live,
+        gemini_api_key=key,
+        gemini_model=env.get("GEMINI_MODEL") or "gemini-3.8-flash",
+        embedding_model=env.get("EMBEDDING_MODEL") or "gemini-embedding-2",
+        pinecone_api_key=env.get("PINECONE_API_KEY", ""),
+        pinecone_index=env.get("PINECONE_INDEX", ""),
+        pinecone_dimensions=_int(env, "PINECONE_DIMENSIONS", 1024, 128, 3072),
+        smtp_server=env.get("SMTP_SERVER") or "smtp.gmail.com",
+        smtp_port=_int(env, "SMTP_PORT", 587, 1, 65535),
+        smtp_username=env.get("SMTP_USERNAME", ""),
+        smtp_password=env.get("SMTP_PASSWORD", ""),
+        timezone=timezone,
+        max_threads=_int(env, "MAX_THREADS_TO_FETCH", 10, 1, 100),
+        meeting_minutes=_int(env, "MEETING_DURATION_MINUTES", 30, 15, 480),
+        days_ahead=_int(env, "DAYS_AHEAD_FOR_SCHEDULING", 7, 1, 30),
+        target_language=(env.get("DEFAULT_TARGET_LANGUAGE") or "en").lower(),
+        memory_path=ROOT / "data" / "style_memory.json",
+    )

@@ -1,111 +1,43 @@
-import google.generativeai as genai
-from typing import Dict, Any, List
-import os
-import logging
-from dotenv import load_dotenv
-from langdetect import detect
-import re
+"""Translate one message with the chat model."""
 
-load_dotenv()
-logging.basicConfig(level=logging.INFO)
+from langdetect import DetectorFactory, LangDetectException, detect
+
+from backend.errors import ModelError
+from config.prompts import TRANSLATION_PROMPT
+
+DetectorFactory.seed = 0  # langdetect is random by default
+
+LANGUAGES = {
+    "en": "English", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian",
+    "pt": "Portuguese", "ru": "Russian", "zh": "Chinese", "ja": "Japanese",
+    "ko": "Korean", "ar": "Arabic", "hi": "Hindi",
+}
+
+
+def detect_language(text):
+    try:
+        return detect(text).split("-")[0]  # zh-cn and zh-tw are both "zh" here
+    except LangDetectException:
+        return ""
+
 
 class EmailTranslator:
-    def __init__(self):
-        genai.configure(api_key=os.getenv('GEMINI_API_KEY'))
-        self.model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
+    def __init__(self, model):
+        self.model = model
 
-    def detect_language(self, text: str) -> str:
-        """Detect the language of the text."""
+    def translate(self, text, target):
+        """Return the translation, or None if the text is already in `target`."""
+        if target not in LANGUAGES:
+            raise ModelError(f"Unsupported language code {target!r}.")
+        if not text.strip():
+            raise ModelError("There is no text to translate.")
+        if detect_language(text) == target:
+            return None
         try:
-            return detect(text)
-        except Exception as e:
-            logging.error(f"Error detecting language: {e}")
-            return "en"  # Default to English
-    
-    def translate_text(self, text: str, target_language: str) -> str:
-        """Translate text to target language using Gemini."""
-        try:
-            # Get language name for the target language code
-            language_name = next((lang['name'] for lang in self.get_supported_languages() 
-                                 if lang['code'] == target_language), target_language)
-            
-            prompt = f"""Translate the following text to {language_name}. 
-            Maintain the original tone and formatting.
-            
-            Text:
-            {text}
-            
-            Translation:"""
-            
-            response = self.model.generate_content(prompt)
-            return response.text
-        except Exception as e:
-            logging.error(f"Error translating text: {e}")
-            return text
-    
-    def translate_email(self, email: Dict[str, Any], target_language: str) -> Dict[str, Any]:
-        """Translate an entire email to target language."""
-        try:
-            # Detect original language
-            original_language = self.detect_language(email['body'])
-            
-            if original_language == target_language:
-                return email
-            
-            # Translate subject and body
-            translated_subject = self.translate_text(email['subject'], target_language)
-            translated_body = self.translate_text(email['body'], target_language)
-            
-            return {
-                **email,
-                'subject': translated_subject,
-                'body': translated_body,
-                'original_language': original_language,
-                'translated_language': target_language
-            }
-        except Exception as e:
-            logging.error(f"Error translating email: {e}")
-            return email
-    
-    def translate_thread(self, thread: Dict[str, Any], target_language: str) -> Dict[str, Any]:
-        """Translate an entire email thread to target language."""
-        try:
-            translated_messages = []
-            
-            for message in thread['messages']:
-                translated_message = self.translate_email(message, target_language)
-                translated_messages.append(translated_message)
-            
-            return {
-                **thread,
-                'messages': translated_messages
-            }
-        except Exception as e:
-            logging.error(f"Error translating thread: {e}")
-            return thread
-    
-    def get_supported_languages(self) -> List[Dict[str, str]]:
-        """Get list of supported languages."""
-        return [
-            {'code': 'en', 'name': 'English'},
-            {'code': 'es', 'name': 'Spanish'},
-            {'code': 'fr', 'name': 'French'},
-            {'code': 'de', 'name': 'German'},
-            {'code': 'it', 'name': 'Italian'},
-            {'code': 'pt', 'name': 'Portuguese'},
-            {'code': 'ru', 'name': 'Russian'},
-            {'code': 'zh', 'name': 'Chinese'},
-            {'code': 'ja', 'name': 'Japanese'},
-            {'code': 'ko', 'name': 'Korean'},
-            {'code': 'ar', 'name': 'Arabic'},
-            {'code': 'hi', 'name': 'Hindi'}
-        ]
-    
-    def format_translation(self, original: str, translated: str, 
-                          original_lang: str, target_lang: str) -> str:
-        """Format translation with original and translated text."""
-        return f"""Original ({original_lang}):
-{original}
-
-Translation ({target_lang}):
-{translated}""" 
+            answer = (TRANSLATION_PROMPT | self.model).invoke({"language": LANGUAGES[target], "text": text})
+            translated = str(answer.text).strip()
+        except Exception as exc:
+            raise ModelError(f"Translation failed: {type(exc).__name__}: {exc}") from exc
+        if not translated:
+            raise ModelError("The model returned an empty translation.")
+        return translated
